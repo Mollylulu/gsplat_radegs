@@ -270,9 +270,9 @@ def proj(
         - **Projected means**. [..., C, N, 2]
         - **Projected covariances**. [..., C, N, 2, 2]
     """
-    assert (
-        camera_model != "ftheta"
-    ), "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+    assert camera_model != "ftheta", (
+        "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+    )
 
     batch_dims = means.shape[:-3]
     C, N = means.shape[-3:-1]
@@ -303,7 +303,8 @@ def fully_fused_projection(
     calc_compensations: bool = False,
     camera_model: Literal["pinhole", "ortho", "fisheye", "ftheta"] = "pinhole",
     opacities: Optional[Tensor] = None,  # [..., N] or None
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    radegs: bool = False,
+) -> Tuple[Tensor, ...]:
     """Projects Gaussians to 2D.
 
     This function fuse the process of computing covariances
@@ -362,6 +363,9 @@ def fully_fused_projection(
         - **depths**. The z-depth of the projected Gaussians. [nnz]
         - **conics**. Inverse of the projected covariances. Return the flattend upper triangle with [nnz, 3]
         - **compensations**. The view-dependent opacity compensation factor. [nnz]
+        - **ray_ts**. Ray distances from camera centers. [nnz] (only if `radegs=True`)
+        - **ray_planes**. Ray-space intersection planes. [nnz, 2] (only if `radegs=True`)
+        - **normals**. Normal vectors in camera space. [nnz, 3] (only if `radegs=True`)
 
         If `packed` is False:
 
@@ -370,6 +374,9 @@ def fully_fused_projection(
         - **depths**. The z-depth of the projected Gaussians. [..., C, N]
         - **conics**. Inverse of the projected covariances. Return the flattend upper triangle with [..., C, N, 3]
         - **compensations**. The view-dependent opacity compensation factor. [..., C, N]
+        - **ray_ts**. Ray distances from camera centers. [..., C, N] (only if `radegs=True`)
+        - **ray_planes**. Ray-space intersection planes. [..., C, N, 2] (only if `radegs=True`)
+        - **normals**. Normal vectors in camera space. [..., C, N, 3] (only if `radegs=True`)
     """
     batch_dims = means.shape[:-2]
     N = means.shape[-2]
@@ -395,9 +402,9 @@ def fully_fused_projection(
         assert opacities.shape == batch_dims + (N,), opacities.shape
         opacities = opacities.contiguous()
 
-    assert (
-        camera_model != "ftheta"
-    ), "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+    assert camera_model != "ftheta", (
+        "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+    )
 
     viewmats = viewmats.contiguous()
     Ks = Ks.contiguous()
@@ -419,6 +426,7 @@ def fully_fused_projection(
             calc_compensations,
             camera_model,
             opacities,
+            radegs,
         )
     else:
         return _FullyFusedProjection.apply(
@@ -437,6 +445,7 @@ def fully_fused_projection(
             calc_compensations,
             camera_model,
             opacities,
+            radegs,
         )
 
 
@@ -546,6 +555,9 @@ def rasterize_to_pixels(
     conics: Tensor,  # [..., N, 3] or [nnz, 3]
     colors: Tensor,  # [..., N, channels] or [nnz, channels]
     opacities: Tensor,  # [..., N] or [nnz]
+    ray_ts: Optional[Tensor],  # [..., N] or [nnz]
+    ray_planes: Optional[Tensor],  # [..., N, 2] or [nnz, 2]
+    normals: Optional[Tensor],  # [..., N, 3] or [nnz, 3]
     image_width: int,
     image_height: int,
     tile_size: int,
@@ -553,9 +565,11 @@ def rasterize_to_pixels(
     flatten_ids: Tensor,  # [n_isects]
     backgrounds: Optional[Tensor] = None,  # [..., channels]
     masks: Optional[Tensor] = None,  # [..., tile_height, tile_width]
+    Ks: Optional[Tensor] = None,  # [..., 3, 3]
     packed: bool = False,
     absgrad: bool = False,
-) -> Tuple[Tensor, Tensor]:
+    radegs: bool = False,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Rasterizes Gaussians to pixels.
 
     Args:
@@ -563,6 +577,9 @@ def rasterize_to_pixels(
         conics: Inverse of the projected covariances with only upper triangle values. [..., N, 3] if packed is False, [nnz, 3] if packed is True.
         colors: Gaussian colors or ND features. [..., N, channels] if packed is False, [nnz, channels] if packed is True.
         opacities: Gaussian opacities that support per-view values. [..., N] if packed is False, [nnz] if packed is True.
+        ray_ts: Ray distances from camera centers. [..., N] if packed is False, [nnz] if packed is True.
+        ray_planes: Ray-space intersection planes. [..., N, 2] if packed is False, [nnz, 2] if packed is True.
+        normals: Normal vectors in camera space. [..., N, 3] if packed is False, [nnz, 3] if packed is True.
         image_width: Image width.
         image_height: Image height.
         tile_size: Tile size.
@@ -570,6 +587,7 @@ def rasterize_to_pixels(
         flatten_ids: The global flatten indices in [I * N] or [nnz] from  `isect_tiles()`. [n_isects]
         backgrounds: Background colors. [..., channels]. Default: None.
         masks: Optional tile mask to skip rendering GS to masked tiles. [..., tile_height, tile_width]. Default: None.
+        Ks: Camera intrinsics. [..., 3, 3]
         packed: If True, the input tensors are expected to be packed with shape [nnz, ...]. Default: False.
         absgrad: If True, the backward pass will compute a `.absgrad` attribute for `means2d`. Default: False.
 
@@ -578,6 +596,9 @@ def rasterize_to_pixels(
 
         - **Rendered colors**. [..., image_height, image_width, channels]
         - **Rendered alphas**. [..., image_height, image_width, 1]
+        - **Expected depths**. [..., image_height, image_width, 1]
+        - **Median depths**. [..., image_height, image_width, 1]
+        - **Expected normals**. [..., image_height, image_width, 3]
     """
 
     image_dims = means2d.shape[:-2]
@@ -589,18 +610,39 @@ def rasterize_to_pixels(
         assert conics.shape == (nnz, 3), conics.shape
         assert colors.shape[0] == nnz, colors.shape
         assert opacities.shape == (nnz,), opacities.shape
+        if radegs:
+            assert ray_ts is not None, "ray_ts is required when radegs=True"
+            assert ray_planes is not None, "ray_planes is required when radegs=True"
+            assert normals is not None, "normals is required when radegs=True"
+            assert ray_ts.shape == (nnz,), ray_ts.shape
+            assert ray_planes.shape == (nnz, 2), ray_planes.shape
+            assert normals.shape == (nnz, 3), normals.shape
     else:
         N = means2d.size(-2)
         assert means2d.shape == image_dims + (N, 2), means2d.shape
         assert conics.shape == image_dims + (N, 3), conics.shape
         assert colors.shape == image_dims + (N, channels), colors.shape
         assert opacities.shape == image_dims + (N,), opacities.shape
+        if radegs:
+            assert ray_ts is not None, "ray_ts is required when radegs=True"
+            assert ray_planes is not None, "ray_planes is required when radegs=True"
+            assert normals is not None, "normals is required when radegs=True"
+            assert ray_ts.shape == image_dims + (N,), ray_ts.shape
+            assert ray_planes.shape == image_dims + (N, 2), ray_planes.shape
+            assert normals.shape == image_dims + (N, 3), normals.shape
     if backgrounds is not None:
         assert backgrounds.shape == image_dims + (channels,), backgrounds.shape
         backgrounds = backgrounds.contiguous()
     if masks is not None:
         assert masks.shape == isect_offsets.shape, masks.shape
         masks = masks.contiguous()
+    if radegs:
+        if Ks is None:
+            raise ValueError("Ks is required for RadeGS rasterization.")
+        assert Ks.shape == image_dims + (3, 3), Ks.shape
+        Ks = Ks.contiguous()
+    else:
+        Ks = None
 
     # Pad the channels to the nearest supported number if necessary
     if channels > 513 or channels == 0:
@@ -649,31 +691,44 @@ def rasterize_to_pixels(
         padded_channels = 0
 
     tile_height, tile_width = isect_offsets.shape[-2:]
-    assert (
-        tile_height * tile_size >= image_height
-    ), f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
-    assert (
-        tile_width * tile_size >= image_width
-    ), f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    assert tile_height * tile_size >= image_height, (
+        f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
+    )
+    assert tile_width * tile_size >= image_width, (
+        f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    )
 
-    render_colors, render_alphas = _RasterizeToPixels.apply(
-        means2d.contiguous(),
-        conics.contiguous(),
-        colors.contiguous(),
-        opacities.contiguous(),
-        backgrounds,
-        masks,
-        image_width,
-        image_height,
-        tile_size,
-        isect_offsets.contiguous(),
-        flatten_ids.contiguous(),
-        absgrad,
+    render_colors, render_alphas, expected_depths, median_depths, expected_normals = (
+        _RasterizeToPixels.apply(
+            means2d.contiguous(),
+            conics.contiguous(),
+            colors.contiguous(),
+            opacities.contiguous(),
+            ray_ts.contiguous() if ray_ts is not None else None,
+            ray_planes.contiguous() if ray_planes is not None else None,
+            normals.contiguous() if normals is not None else None,
+            backgrounds,
+            masks,
+            image_width,
+            image_height,
+            tile_size,
+            Ks,
+            isect_offsets.contiguous(),
+            flatten_ids.contiguous(),
+            absgrad,
+            radegs,
+        )
     )
 
     if padded_channels > 0:
         render_colors = render_colors[..., :-padded_channels]
-    return render_colors, render_alphas
+    return (
+        render_colors,
+        render_alphas,
+        expected_depths,
+        median_depths,
+        expected_normals,
+    )
 
 
 def rasterize_to_pixels_eval3d(
@@ -730,9 +785,9 @@ def rasterize_to_pixels_eval3d(
     assert colors.ndim in (num_batch_dims + 2, num_batch_dims + 3), colors.shape
     if colors.ndim == num_batch_dims + 2:
         raise NotImplementedError("packed mode is not supported yet")
-        assert (
-            colors.shape[:-2] == batch_dims and colors.shape[-1] == channels
-        ), colors.shape
+        assert colors.shape[:-2] == batch_dims and colors.shape[-1] == channels, (
+            colors.shape
+        )
     else:
         assert colors.shape == batch_dims + (C, N, channels), colors.shape
     assert opacities.shape == colors.shape[:-1], opacities.shape
@@ -811,12 +866,12 @@ def rasterize_to_pixels_eval3d(
         padded_channels = 0
 
     tile_height, tile_width = isect_offsets.shape[-2:]
-    assert (
-        tile_height * tile_size >= image_height
-    ), f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
-    assert (
-        tile_width * tile_size >= image_width
-    ), f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    assert tile_height * tile_size >= image_height, (
+        f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
+    )
+    assert tile_width * tile_size >= image_width, (
+        f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    )
 
     render_colors, render_alphas = _RasterizeToPixelsEval3D.apply(
         means.contiguous(),
@@ -908,12 +963,12 @@ def rasterize_to_indices_in_range(
         tile_height,
         tile_width,
     ), isect_offsets.shape
-    assert (
-        tile_height * tile_size >= image_height
-    ), f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
-    assert (
-        tile_width * tile_size >= image_width
-    ), f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    assert tile_height * tile_size >= image_height, (
+        f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
+    )
+    assert tile_width * tile_size >= image_width, (
+        f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    )
 
     out_gauss_ids, out_indices = _make_lazy_cuda_func("rasterize_to_indices_3dgs")(
         range_start,
@@ -987,9 +1042,9 @@ class _Proj(torch.autograd.Function):
         height: int,
         camera_model: Literal["pinhole", "ortho", "fisheye", "ftheta"] = "pinhole",
     ) -> Tuple[Tensor, Tensor]:
-        assert (
-            camera_model != "ftheta"
-        ), "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+        assert camera_model != "ftheta", (
+            "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+        )
 
         camera_model_type = _make_lazy_cuda_obj(
             f"CameraModelType.{camera_model.upper()}"
@@ -1049,35 +1104,69 @@ class _FullyFusedProjection(torch.autograd.Function):
         calc_compensations: bool,
         camera_model: Literal["pinhole", "ortho", "fisheye", "ftheta"] = "pinhole",
         opacities: Optional[Tensor] = None,  # [..., N] or None
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        assert (
-            camera_model != "ftheta"
-        ), "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+        radegs: bool = False,
+    ) -> Tuple[Tensor, ...]:
+        assert camera_model != "ftheta", (
+            "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+        )
 
         camera_model_type = _make_lazy_cuda_obj(
             f"CameraModelType.{camera_model.upper()}"
         )
 
         # "covars" and {"quats", "scales"} are mutually exclusive
-        radii, means2d, depths, conics, compensations = _make_lazy_cuda_func(
-            "projection_ewa_3dgs_fused_fwd"
-        )(
-            means,
-            covars,
-            quats,
-            scales,
-            opacities,
-            viewmats,
-            Ks,
-            width,
-            height,
-            eps2d,
-            near_plane,
-            far_plane,
-            radius_clip,
-            calc_compensations,
-            camera_model_type,
-        )
+        ray_ts = None
+        ray_planes = None
+        normals = None
+        if radegs:
+            (
+                radii,
+                means2d,
+                depths,
+                conics,
+                compensations,
+                ray_ts,
+                ray_planes,
+                normals,
+            ) = _make_lazy_cuda_func("projection_ewa_3dgs_fused_fwd")(
+                means,
+                covars,
+                quats,
+                scales,
+                opacities,
+                viewmats,
+                Ks,
+                width,
+                height,
+                eps2d,
+                near_plane,
+                far_plane,
+                radius_clip,
+                calc_compensations,
+                camera_model_type,
+                radegs,
+            )
+        else:
+            radii, means2d, depths, conics, compensations = _make_lazy_cuda_func(
+                "projection_ewa_3dgs_fused_fwd"
+            )(
+                means,
+                covars,
+                quats,
+                scales,
+                opacities,
+                viewmats,
+                Ks,
+                width,
+                height,
+                eps2d,
+                near_plane,
+                far_plane,
+                radius_clip,
+                calc_compensations,
+                camera_model_type,
+                radegs,
+            )
         if not calc_compensations:
             compensations = None
         ctx.save_for_backward(
@@ -1087,11 +1176,23 @@ class _FullyFusedProjection(torch.autograd.Function):
         ctx.height = height
         ctx.eps2d = eps2d
         ctx.camera_model_type = camera_model_type
+        ctx.radegs = radegs
 
+        if radegs:
+            return (
+                radii,
+                means2d,
+                depths,
+                conics,
+                compensations,
+                ray_ts,
+                ray_planes,
+                normals,
+            )
         return radii, means2d, depths, conics, compensations
 
     @staticmethod
-    def backward(ctx, v_radii, v_means2d, v_depths, v_conics, v_compensations):
+    def backward(ctx, *grad_outputs):
         (
             means,
             covars,
@@ -1107,6 +1208,30 @@ class _FullyFusedProjection(torch.autograd.Function):
         height = ctx.height
         eps2d = ctx.eps2d
         camera_model_type = ctx.camera_model_type
+        radegs = ctx.radegs
+
+        if radegs:
+            (
+                v_radii,
+                v_means2d,
+                v_depths,
+                v_conics,
+                v_compensations,
+                v_ray_ts,
+                v_ray_planes,
+                v_normals,
+            ) = grad_outputs
+        else:
+            (
+                v_radii,
+                v_means2d,
+                v_depths,
+                v_conics,
+                v_compensations,
+            ) = grad_outputs
+            v_ray_ts = None
+            v_ray_planes = None
+            v_normals = None
         if v_compensations is not None:
             v_compensations = v_compensations.contiguous()
         v_means, v_covars, v_quats, v_scales, v_viewmats = _make_lazy_cuda_func(
@@ -1129,7 +1254,11 @@ class _FullyFusedProjection(torch.autograd.Function):
             v_depths.contiguous(),
             v_conics.contiguous(),
             v_compensations,
+            v_ray_ts.contiguous() if v_ray_ts is not None else None,
+            v_ray_planes.contiguous() if v_ray_planes is not None else None,
+            v_normals.contiguous() if v_normals is not None else None,
             ctx.needs_input_grad[4],  # viewmats_requires_grad
+            ctx.radegs,
         )
         if not ctx.needs_input_grad[0]:
             v_means = None
@@ -1147,17 +1276,17 @@ class _FullyFusedProjection(torch.autograd.Function):
             v_quats,
             v_scales,
             v_viewmats,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            None,  # Ks
+            None,  # width
+            None,  # height
+            None,  # eps2d
+            None,  # near_plane
+            None,  # far_plane
+            None,  # radius_clip
+            None,  # calc_compensations
+            None,  # camera_model
+            None,  # opacities
+            None,  # radegs
         )
 
 
@@ -1240,9 +1369,11 @@ def fully_fused_projection_with_ut(
         radial_coeffs.contiguous() if radial_coeffs is not None else None,
         tangential_coeffs.contiguous() if tangential_coeffs is not None else None,
         thin_prism_coeffs.contiguous() if thin_prism_coeffs is not None else None,
-        ftheta_coeffs.to_cpp()
-        if ftheta_coeffs is not None
-        else FThetaCameraDistortionParameters.to_cpp_default(),
+        (
+            ftheta_coeffs.to_cpp()
+            if ftheta_coeffs is not None
+            else FThetaCameraDistortionParameters.to_cpp_default()
+        ),
     )
     if not calc_compensations:
         compensations = None
@@ -1259,29 +1390,45 @@ class _RasterizeToPixels(torch.autograd.Function):
         conics: Tensor,  # [..., N, 3] or [nnz, 3]
         colors: Tensor,  # [..., N, channels] or [nnz, channels]
         opacities: Tensor,  # [..., N] or [nnz]
+        ray_ts: Optional[Tensor],  # [..., N] or [nnz]
+        ray_planes: Optional[Tensor],  # [..., N, 2] or [nnz, 2]
+        normals: Optional[Tensor],  # [..., N, 3] or [nnz, 3]
         backgrounds: Tensor,  # [..., channels], Optional
         masks: Tensor,  # [..., tile_height, tile_width], Optional
         width: int,
         height: int,
         tile_size: int,
+        Ks: Optional[Tensor],  # [..., 3, 3]
         isect_offsets: Tensor,  # [..., tile_height, tile_width]
         flatten_ids: Tensor,  # [n_isects]
         absgrad: bool,
-    ) -> Tuple[Tensor, Tensor]:
-        render_colors, render_alphas, last_ids = _make_lazy_cuda_func(
-            "rasterize_to_pixels_3dgs_fwd"
-        )(
+        radegs: bool,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        (
+            render_colors,
+            render_alphas,
+            expected_depths,
+            median_depths,
+            expected_normals,
+            median_ids,
+            last_ids,
+        ) = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_fwd")(
             means2d,
             conics,
             colors,
             opacities,
+            ray_ts,
+            ray_planes,
+            normals,
             backgrounds,
             masks,
             width,
             height,
             tile_size,
+            Ks,
             isect_offsets,
             flatten_ids,
+            radegs,
         )
 
         ctx.save_for_backward(
@@ -1289,44 +1436,75 @@ class _RasterizeToPixels(torch.autograd.Function):
             conics,
             colors,
             opacities,
+            ray_ts if ray_ts is not None else means2d.new_empty(0),
+            ray_planes if ray_planes is not None else means2d.new_empty(0),
+            normals if normals is not None else means2d.new_empty(0),
             backgrounds,
             masks,
             isect_offsets,
             flatten_ids,
             render_alphas,
             last_ids,
+            median_ids,
+            Ks if Ks is not None else means2d.new_empty(0),
         )
         ctx.width = width
         ctx.height = height
         ctx.tile_size = tile_size
         ctx.absgrad = absgrad
+        ctx.radegs = radegs
 
         # double to float
         render_alphas = render_alphas.float()
-        return render_colors, render_alphas
+        return (
+            render_colors,
+            render_alphas,
+            expected_depths,
+            median_depths,
+            expected_normals,
+        )
 
     @staticmethod
     def backward(
         ctx,
         v_render_colors: Tensor,  # [..., H, W, 3]
         v_render_alphas: Tensor,  # [..., H, W, 1]
+        v_render_expected_depths: Tensor,  # [..., H, W, 1]
+        v_render_median_depths: Tensor,  # [..., H, W, 1]
+        v_render_expected_normals: Tensor,  # [..., H, W, 3]
     ):
         (
             means2d,
             conics,
             colors,
             opacities,
+            ray_ts,
+            ray_planes,
+            normals,
             backgrounds,
             masks,
             isect_offsets,
             flatten_ids,
             render_alphas,
             last_ids,
+            median_ids,
+            Ks,
         ) = ctx.saved_tensors
         width = ctx.width
         height = ctx.height
         tile_size = ctx.tile_size
         absgrad = ctx.absgrad
+        radegs = ctx.radegs
+
+        if not radegs:
+            ray_ts = None
+            ray_planes = None
+            normals = None
+            median_ids = None
+            Ks = None
+            v_render_expected_depths = None
+            v_render_median_depths = None
+            v_render_expected_normals = None
 
         (
             v_means2d_abs,
@@ -1334,29 +1512,47 @@ class _RasterizeToPixels(torch.autograd.Function):
             v_conics,
             v_colors,
             v_opacities,
+            v_ray_ts,
+            v_ray_planes,
+            v_normals,
         ) = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_bwd")(
             means2d,
             conics,
             colors,
             opacities,
+            ray_ts,
+            ray_planes,
+            normals,
             backgrounds,
             masks,
             width,
             height,
             tile_size,
+            Ks,
             isect_offsets,
             flatten_ids,
             render_alphas,
             last_ids,
+            median_ids,
             v_render_colors.contiguous(),
             v_render_alphas.contiguous(),
+            v_render_expected_depths.contiguous()
+            if v_render_expected_depths is not None
+            else None,
+            v_render_median_depths.contiguous()
+            if v_render_median_depths is not None
+            else None,
+            v_render_expected_normals.contiguous()
+            if v_render_expected_normals is not None
+            else None,
             absgrad,
+            radegs,
         )
 
         if absgrad:
             means2d.absgrad = v_means2d_abs
 
-        if ctx.needs_input_grad[4]:
+        if ctx.needs_input_grad[7]:
             v_backgrounds = (v_render_colors * (1.0 - render_alphas).float()).sum(
                 dim=(-3, -2)
             )
@@ -1364,18 +1560,23 @@ class _RasterizeToPixels(torch.autograd.Function):
             v_backgrounds = None
 
         return (
-            v_means2d,
-            v_conics,
-            v_colors,
-            v_opacities,
-            v_backgrounds,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            v_means2d,  # means2d
+            v_conics,  # conics
+            v_colors,  # colors
+            v_opacities,  # opacities
+            v_ray_ts,  # ray_ts
+            v_ray_planes,  # ray_planes
+            v_normals,  # normals
+            v_backgrounds,  # backgrounds
+            None,  # masks
+            None,  # width
+            None,  # height
+            None,  # tile_size
+            None,  # Ks
+            None,  # isect_offsets
+            None,  # flatten_ids
+            None,  # absgrad
+            None,  # radegs
         )
 
 
@@ -1510,9 +1711,13 @@ class _RasterizeToPixelsEval3D(torch.autograd.Function):
         tile_size = ctx.tile_size
         ftheta_coeffs = ctx.ftheta_coeffs
 
-        (v_means, v_quats, v_scales, v_colors, v_opacities,) = _make_lazy_cuda_func(
-            "rasterize_to_pixels_from_world_3dgs_bwd"
-        )(
+        (
+            v_means,
+            v_quats,
+            v_scales,
+            v_colors,
+            v_opacities,
+        ) = _make_lazy_cuda_func("rasterize_to_pixels_from_world_3dgs_bwd")(
             means,
             quats,
             scales,
@@ -1599,42 +1804,80 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
         calc_compensations: bool,
         camera_model: Literal["pinhole", "ortho", "fisheye", "ftheta"] = "pinhole",
         opacities: Optional[Tensor] = None,  # [..., N] or None
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-        assert (
-            camera_model != "ftheta"
-        ), "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+        radegs: bool = False,
+    ) -> Tuple[Tensor, ...]:
+        assert camera_model != "ftheta", (
+            "ftheta camera is only supported via UT, please set with_ut=True in the rasterization()"
+        )
 
         camera_model_type = _make_lazy_cuda_obj(
             f"CameraModelType.{camera_model.upper()}"
         )
 
-        (
-            indptr,
-            batch_ids,
-            camera_ids,
-            gaussian_ids,
-            radii,
-            means2d,
-            depths,
-            conics,
-            compensations,
-        ) = _make_lazy_cuda_func("projection_ewa_3dgs_packed_fwd")(
-            means,
-            covars,  # optional
-            quats,  # optional
-            scales,  # optional
-            opacities,  # optional
-            viewmats,
-            Ks,
-            width,
-            height,
-            eps2d,
-            near_plane,
-            far_plane,
-            radius_clip,
-            calc_compensations,
-            camera_model_type,
-        )
+        ray_ts = None
+        ray_planes = None
+        normals = None
+        if radegs:
+            (
+                indptr,
+                batch_ids,
+                camera_ids,
+                gaussian_ids,
+                radii,
+                means2d,
+                depths,
+                conics,
+                compensations,
+                ray_ts,
+                ray_planes,
+                normals,
+            ) = _make_lazy_cuda_func("projection_ewa_3dgs_packed_fwd")(
+                means,
+                covars,  # optional
+                quats,  # optional
+                scales,  # optional
+                opacities,  # optional
+                viewmats,
+                Ks,
+                width,
+                height,
+                eps2d,
+                near_plane,
+                far_plane,
+                radius_clip,
+                calc_compensations,
+                camera_model_type,
+                radegs,
+            )
+        else:
+            (
+                indptr,
+                batch_ids,
+                camera_ids,
+                gaussian_ids,
+                radii,
+                means2d,
+                depths,
+                conics,
+                compensations,
+            ) = _make_lazy_cuda_func("projection_ewa_3dgs_packed_fwd")(
+                means,
+                covars,  # optional
+                quats,  # optional
+                scales,  # optional
+                opacities,  # optional
+                viewmats,
+                Ks,
+                width,
+                height,
+                eps2d,
+                near_plane,
+                far_plane,
+                radius_clip,
+                calc_compensations,
+                camera_model_type,
+                radegs,
+            )
         if not calc_compensations:
             compensations = None
         ctx.save_for_backward(
@@ -1655,7 +1898,23 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
         ctx.eps2d = eps2d
         ctx.sparse_grad = sparse_grad
         ctx.camera_model_type = camera_model_type
+        ctx.radegs = radegs
 
+        if radegs:
+            return (
+                batch_ids,
+                camera_ids,
+                gaussian_ids,
+                indptr,
+                radii,
+                means2d,
+                depths,
+                conics,
+                compensations,
+                ray_ts,
+                ray_planes,
+                normals,
+            )
         return (
             batch_ids,
             camera_ids,
@@ -1669,18 +1928,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
         )
 
     @staticmethod
-    def backward(
-        ctx,
-        v_batch_ids,
-        v_camera_ids,
-        v_gaussian_ids,
-        v_indptr,
-        v_radii,
-        v_means2d,
-        v_depths,
-        v_conics,
-        v_compensations,
-    ):
+    def backward(ctx, *grad_outputs):
         (
             batch_ids,
             camera_ids,
@@ -1699,6 +1947,38 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
         eps2d = ctx.eps2d
         sparse_grad = ctx.sparse_grad
         camera_model_type = ctx.camera_model_type
+        radegs = ctx.radegs
+
+        if radegs:
+            (
+                v_batch_ids,
+                v_camera_ids,
+                v_gaussian_ids,
+                v_indptr,
+                v_radii,
+                v_means2d,
+                v_depths,
+                v_conics,
+                v_compensations,
+                v_ray_ts,
+                v_ray_planes,
+                v_normals,
+            ) = grad_outputs
+        else:
+            (
+                v_batch_ids,
+                v_camera_ids,
+                v_gaussian_ids,
+                v_indptr,
+                v_radii,
+                v_means2d,
+                v_depths,
+                v_conics,
+                v_compensations,
+            ) = grad_outputs
+            v_ray_ts = None
+            v_ray_planes = None
+            v_normals = None
 
         if v_compensations is not None:
             v_compensations = v_compensations.contiguous()
@@ -1724,8 +2004,12 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
             v_depths.contiguous(),
             v_conics.contiguous(),
             v_compensations,
+            v_ray_ts.contiguous() if v_ray_ts is not None else None,
+            v_ray_planes.contiguous() if v_ray_planes is not None else None,
+            v_normals.contiguous() if v_normals is not None else None,
             ctx.needs_input_grad[4],  # viewmats_requires_grad
             sparse_grad,
+            ctx.radegs,
         )
 
         if sparse_grad:
@@ -1785,6 +2069,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
             v_quats,
             v_scales,
             v_viewmats,
+            None,
             None,
             None,
             None,
@@ -2315,12 +2600,12 @@ def rasterize_to_pixels_2dgs(
     else:
         padded_channels = 0
     tile_height, tile_width = isect_offsets.shape[-2:]
-    assert (
-        tile_height * tile_size >= image_height
-    ), f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
-    assert (
-        tile_width * tile_size >= image_width
-    ), f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    assert tile_height * tile_size >= image_height, (
+        f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
+    )
+    assert tile_width * tile_size >= image_width, (
+        f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    )
 
     (
         render_colors,
@@ -2414,12 +2699,12 @@ def rasterize_to_indices_in_range_2dgs(
         tile_height,
         tile_width,
     ), isect_offsets.shape
-    assert (
-        tile_height * tile_size >= image_height
-    ), f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
-    assert (
-        tile_width * tile_size >= image_width
-    ), f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    assert tile_height * tile_size >= image_height, (
+        f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
+    )
+    assert tile_width * tile_size >= image_width, (
+        f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
+    )
 
     out_gauss_ids, out_indices = _make_lazy_cuda_func("rasterize_to_indices_2dgs")(
         range_start,
@@ -2525,7 +2810,6 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
         v_render_distort: Tensor,
         v_render_median: Tensor,
     ):
-
         (
             means2d,
             ray_transforms,
