@@ -66,8 +66,8 @@ __global__ void projection_ewa_simple_fwd_kernel(
             height,
             covar2d,
             mean2d,
-            &ray_plane,
-            &normal
+            ray_plane,
+            normal
         );
         break;
     case CameraModelType::ORTHO: // orthographic projection
@@ -207,23 +207,37 @@ __global__ void projection_ewa_simple_bwd_kernel(
     const vec2 v_ray_plane = glm::make_vec2(v_ray_planes);
     const vec3 v_normal = glm::make_vec3(v_normals);
 
+    mat3 v_K(0.f);
+
     switch (camera_model) {
     case CameraModelType::PINHOLE: // perspective projection
+        // persp_proj_vjp(
+        //     mean,
+        //     covar,
+        //     fx,
+        //     fy,
+        //     cx,
+        //     cy,
+        //     width,
+        //     height,
+        //     glm::transpose(v_covar2d),
+        //     v_mean2d,
+        //     &v_ray_plane,
+        //     &v_normal,
+        //     v_mean,
+        //     v_covar,
+        //     v_K
+        // );
+        vec2 v_ray_plane_val = vec2(0.f);
+        vec3 v_normal_val    = vec3(0.f);
+
         persp_proj_vjp(
-            mean,
-            covar,
-            fx,
-            fy,
-            cx,
-            cy,
-            width,
-            height,
-            glm::transpose(v_covar2d),
-            v_mean2d,
-            &v_ray_plane,
-            &v_normal,
-            v_mean,
-            v_covar
+            mean, covar, fx, fy, cx, cy, width, height,
+            glm::transpose(v_covar2d), v_mean2d,
+            v_ray_plane_val,
+            v_normal_val,
+            v_mean, v_covar, v_K,
+            false
         );
         break;
     case CameraModelType::ORTHO: // orthographic projection

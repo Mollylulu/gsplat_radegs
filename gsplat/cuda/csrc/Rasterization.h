@@ -44,6 +44,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
     at::Tensor expected_depths,  // [..., image_height, image_width, 1]
     at::Tensor median_depths,    // [..., image_height, image_width, 1]
     at::Tensor expected_normals, // [..., image_height, image_width, 3]
+    at::Tensor render_distort,   // [..., image_height, image_width, 1]
     at::Tensor median_ids,       // [..., image_height, image_width]
     at::Tensor last_ids          // [..., image_height, image_width]
 );
@@ -69,6 +70,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids,  // [n_isects]
     // forward outputs
+    const at::Tensor render_colors, // [..., image_height, image_width, CDIM]
     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
     const at::Tensor last_ids,      // [..., image_height, image_width]
     const c10::optional<at::Tensor>
@@ -91,6 +93,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     c10::optional<at::Tensor> v_ray_ts,      // [..., N] or [nnz]
     c10::optional<at::Tensor> v_ray_planes,  // [..., N, 2] or [nnz, 2]
     c10::optional<at::Tensor> v_normals,     // [..., N, 3] or [nnz, 3]
+    const at::Tensor v_render_distort, // [..., image_height, image_width, 1]
     const bool radegs
 );
 

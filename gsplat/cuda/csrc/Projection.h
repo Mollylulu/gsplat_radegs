@@ -100,7 +100,8 @@ void launch_projection_ewa_3dgs_fused_bwd_kernel(
     at::Tensor v_covars,  // [..., N, 3, 3]
     at::Tensor v_quats,   // [..., N, 4]
     at::Tensor v_scales,  // [..., N, 3]
-    at::Tensor v_viewmats // [..., C, 4, 4]
+    at::Tensor v_viewmats, // [..., C, 4, 4]
+    at::Tensor v_Ks        // [..., C, 3, 3]
 );
 
 void launch_projection_ewa_3dgs_packed_fwd_kernel(
@@ -171,7 +172,8 @@ void launch_projection_ewa_3dgs_packed_bwd_kernel(
     at::optional<at::Tensor> v_covars,  // [..., N, 6] or [nnz, 6] Optional
     at::optional<at::Tensor> v_quats,   // [..., N, 4] or [nnz, 4] Optional
     at::optional<at::Tensor> v_scales,  // [..., N, 3] or [nnz, 3] Optional
-    at::optional<at::Tensor> v_viewmats // [..., C, 4, 4] Optional
+    at::optional<at::Tensor> v_viewmats, // [..., C, 4, 4] Optional
+    at::optional<at::Tensor> v_Ks        // [..., C, 3, 3] Optional
 );
 
 void launch_projection_2dgs_fused_fwd_kernel(

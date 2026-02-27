@@ -569,7 +569,8 @@ def rasterize_to_pixels(
     packed: bool = False,
     absgrad: bool = False,
     radegs: bool = False,
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    distloss: bool = False,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Rasterizes Gaussians to pixels.
 
     Args:
@@ -698,7 +699,7 @@ def rasterize_to_pixels(
         f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
     )
 
-    render_colors, render_alphas, expected_depths, median_depths, expected_normals = (
+    render_colors, render_alphas, expected_depths, median_depths, expected_normals, render_distort = (
         _RasterizeToPixels.apply(
             means2d.contiguous(),
             conics.contiguous(),
@@ -717,6 +718,7 @@ def rasterize_to_pixels(
             flatten_ids.contiguous(),
             absgrad,
             radegs,
+            distloss,
         )
     )
 
@@ -728,6 +730,7 @@ def rasterize_to_pixels(
         expected_depths,
         median_depths,
         expected_normals,
+        render_distort,
     )
 
 
@@ -1146,8 +1149,18 @@ class _FullyFusedProjection(torch.autograd.Function):
                 camera_model_type,
                 radegs,
             )
+
+            # valid = (radii[..., 0] > 0)  # 或 radii[...,0]>0 & radii[...,1]>0
+            # nv = normals[valid]
+            # print("nv abs max:", nv.abs().max().item())
+            # print("nv norm mean/max:",
+            #     torch.linalg.norm(nv, dim=-1).mean().item(),
+            #     torch.linalg.norm(nv, dim=-1).max().item())
+            # print("nan count:", torch.isnan(nv).any(dim=-1).sum().item())
+            # import pdb; pdb.set_trace()
+
         else:
-            radii, means2d, depths, conics, compensations = _make_lazy_cuda_func(
+            radii, means2d, depths, conics, compensations, _, _, _ = _make_lazy_cuda_func(
                 "projection_ewa_3dgs_fused_fwd"
             )(
                 means,
@@ -1234,7 +1247,8 @@ class _FullyFusedProjection(torch.autograd.Function):
             v_normals = None
         if v_compensations is not None:
             v_compensations = v_compensations.contiguous()
-        v_means, v_covars, v_quats, v_scales, v_viewmats = _make_lazy_cuda_func(
+
+        v_means, v_covars, v_quats, v_scales, v_viewmats, v_Ks = _make_lazy_cuda_func(
             "projection_ewa_3dgs_fused_bwd"
         )(
             means,
@@ -1270,13 +1284,16 @@ class _FullyFusedProjection(torch.autograd.Function):
             v_scales = None
         if not ctx.needs_input_grad[4]:
             v_viewmats = None
+        if not ctx.needs_input_grad[5]:
+            v_Ks = None
+
         return (
             v_means,
             v_covars,
             v_quats,
             v_scales,
             v_viewmats,
-            None,  # Ks
+            v_Ks,  # Ks
             None,  # width
             None,  # height
             None,  # eps2d
@@ -1403,13 +1420,15 @@ class _RasterizeToPixels(torch.autograd.Function):
         flatten_ids: Tensor,  # [n_isects]
         absgrad: bool,
         radegs: bool,
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        distloss: bool,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         (
             render_colors,
             render_alphas,
             expected_depths,
             median_depths,
             expected_normals,
+            render_distort,
             median_ids,
             last_ids,
         ) = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_fwd")(
@@ -1443,6 +1462,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             masks,
             isect_offsets,
             flatten_ids,
+            render_colors,
             render_alphas,
             last_ids,
             median_ids,
@@ -1453,6 +1473,7 @@ class _RasterizeToPixels(torch.autograd.Function):
         ctx.tile_size = tile_size
         ctx.absgrad = absgrad
         ctx.radegs = radegs
+        ctx.distloss = distloss
 
         # double to float
         render_alphas = render_alphas.float()
@@ -1462,6 +1483,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             expected_depths,
             median_depths,
             expected_normals,
+            render_distort,
         )
 
     @staticmethod
@@ -1472,6 +1494,7 @@ class _RasterizeToPixels(torch.autograd.Function):
         v_render_expected_depths: Tensor,  # [..., H, W, 1]
         v_render_median_depths: Tensor,  # [..., H, W, 1]
         v_render_expected_normals: Tensor,  # [..., H, W, 3]
+        v_render_distort: Tensor,  # [..., H, W, 1]
     ):
         (
             means2d,
@@ -1485,6 +1508,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             masks,
             isect_offsets,
             flatten_ids,
+            render_colors,
             render_alphas,
             last_ids,
             median_ids,
@@ -1531,6 +1555,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             Ks,
             isect_offsets,
             flatten_ids,
+            render_colors,
             render_alphas,
             last_ids,
             median_ids,
@@ -1545,12 +1570,23 @@ class _RasterizeToPixels(torch.autograd.Function):
             v_render_expected_normals.contiguous()
             if v_render_expected_normals is not None
             else None,
+            v_render_distort.contiguous(),
             absgrad,
             radegs,
         )
 
         if absgrad:
             means2d.absgrad = v_means2d_abs
+
+        # Only return gradients for inputs that are differentiable.
+        # PyTorch requires backward to return None for non-Variable inputs
+        # or inputs that do not require grad.
+        if not ctx.needs_input_grad[4]:  # ray_ts
+            v_ray_ts = None
+        if not ctx.needs_input_grad[5]:  # ray_planes
+            v_ray_planes = None
+        if not ctx.needs_input_grad[6]:  # normals
+            v_normals = None
 
         if ctx.needs_input_grad[7]:
             v_backgrounds = (v_render_colors * (1.0 - render_alphas).float()).sum(
@@ -1577,6 +1613,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             None,  # flatten_ids
             None,  # absgrad
             None,  # radegs
+            None,  # distloss
         )
 
 
@@ -1860,6 +1897,9 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
                 depths,
                 conics,
                 compensations,
+                _,
+                _,
+                _
             ) = _make_lazy_cuda_func("projection_ewa_3dgs_packed_fwd")(
                 means,
                 covars,  # optional
@@ -1982,7 +2022,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
 
         if v_compensations is not None:
             v_compensations = v_compensations.contiguous()
-        v_means, v_covars, v_quats, v_scales, v_viewmats = _make_lazy_cuda_func(
+        v_means, v_covars, v_quats, v_scales, v_viewmats, v_Ks = _make_lazy_cuda_func(
             "projection_ewa_3dgs_packed_bwd"
         )(
             means,
@@ -2062,6 +2102,8 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
                 )
         if not ctx.needs_input_grad[4]:
             v_viewmats = None
+        if not ctx.needs_input_grad[5]:
+            v_Ks = None
 
         return (
             v_means,
@@ -2069,7 +2111,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
             v_quats,
             v_scales,
             v_viewmats,
-            None,
+            v_Ks,
             None,
             None,
             None,

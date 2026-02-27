@@ -143,6 +143,8 @@ def rasterization(
     # rolling shutter
     rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
     viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
+    #
+    distloss: bool = False,
 ) -> Tuple[Tensor, Tensor, Dict]:
     """Rasterize a set of 3D Gaussians (N) to a batch of image planes (C).
 
@@ -364,6 +366,16 @@ def rasterization(
     assert viewmats.shape == batch_dims + (C, 4, 4), viewmats.shape
     assert Ks.shape == batch_dims + (C, 3, 3), Ks.shape
     assert render_mode in ["RGB", "D", "ED", "RGB+D", "RGB+ED"], render_mode
+
+    if distloss:
+        assert render_mode in [
+            "D",
+            "ED",
+            "RGB+D",
+            "RGB+ED",
+        ], (
+            f"distloss requires depth rendering, render_mode should be D, ED, RGB+D, RGB+ED, but got {render_mode}"
+        )
 
     def reshape_view(C: int, world_view: torch.Tensor, N_world: list) -> torch.Tensor:
         view_list = list(
@@ -789,8 +801,13 @@ def rasterization(
     if colors.shape[-1] > channel_chunk:
         # slice into chunks
         n_chunks = (colors.shape[-1] + channel_chunk - 1) // channel_chunk
-        render_colors, render_alphas = [], []
+        render_colors, render_alphas, render_distorts = [], [], []
+
+        if RadeGS:
+            expected_depths_list, median_depths_list, expected_normals_list = [], [], []
+
         for i in range(n_chunks):
+            import pdb; pdb.set_trace()
             colors_chunk = colors[..., i * channel_chunk : (i + 1) * channel_chunk]
             backgrounds_chunk = (
                 backgrounds[..., i * channel_chunk : (i + 1) * channel_chunk]
@@ -822,12 +839,14 @@ def rasterization(
                 )
             else:
                 if RadeGS:
+                    assert not packed, "Rade-GS is currently not supported in packed mode."
                     (
                         render_colors_,
                         render_alphas_,
                         expected_depths_,
                         median_depths_,
                         expected_normals_,
+                        render_distort_
                     ) = rasterize_to_pixels(
                         means2d,
                         conics,
@@ -846,19 +865,13 @@ def rasterization(
                         packed=packed,
                         absgrad=absgrad,
                         radegs=True,
+                        distloss=distloss,
                     )
-                    meta.update(
-                        {
-                            "expected_depths": expected_depths_
-                            / render_alphas_.clamp(min=1e-10),
-                            "median_depths": median_depths_,
-                            "expected_normals": torch.nn.functional.normalize(
-                                expected_normals_, dim=-1
-                            ),
-                        }
-                    )
+                    expected_depths_list.append(expected_depths_)
+                    median_depths_list.append(median_depths_)
+                    expected_normals_list.append(expected_normals_)
                 else:
-                    render_colors_, render_alphas_, *_ = rasterize_to_pixels(
+                    render_colors_, render_alphas_, *_, render_distort_ = rasterize_to_pixels(
                         means2d,
                         conics,
                         colors_chunk,
@@ -875,12 +888,31 @@ def rasterization(
                         packed=packed,
                         absgrad=absgrad,
                         radegs=False,
+                        distloss=distloss,
                     )
             render_colors.append(render_colors_)
             render_alphas.append(render_alphas_)
+            render_distorts.append(render_distort_)
 
         render_colors = torch.cat(render_colors, dim=-1)
+        render_distorts = torch.cat(render_distorts, dim=-1)
         render_alphas = render_alphas[0]  # discard the rest
+
+        if RadeGS:
+            expected_depths = torch.cat(expected_depths_list, dim=-1)
+            median_depths = torch.cat(median_depths_list, dim=-1)
+            expected_normals = torch.cat(expected_normals_list, dim=-1)
+            meta.update(
+                {
+                    "expected_depths": expected_depths
+                    / render_alphas.clamp(min=1e-10),
+                    "median_depths": median_depths,
+                    "expected_normals": torch.nn.functional.normalize(
+                        expected_normals, dim=-1
+                    ),
+                }
+            )
+
     else:
         if with_eval3d:
             render_colors, render_alphas = rasterize_to_pixels_eval3d(
@@ -913,6 +945,7 @@ def rasterization(
                     expected_depths,
                     median_depths_,
                     expected_normals_,
+                    render_distort
                 ) = rasterize_to_pixels(
                     means2d,
                     conics,
@@ -931,6 +964,7 @@ def rasterization(
                     packed=packed,
                     absgrad=absgrad,
                     radegs=True,
+                    distloss=distloss,
                 )
                 meta.update(
                     {
@@ -943,7 +977,7 @@ def rasterization(
                     }
                 )
             else:
-                render_colors, render_alphas, *_ = rasterize_to_pixels(
+                render_colors, render_alphas, *_, render_distort = rasterize_to_pixels(
                     means2d,
                     conics,
                     colors,
@@ -960,7 +994,11 @@ def rasterization(
                     packed=packed,
                     absgrad=absgrad,
                     radegs=False,
+                    distloss=distloss,
                 )
+
+            meta["render_distort"] = render_distort
+
     if render_mode in ["ED", "RGB+ED"]:
         # normalize the accumulated depth to get the expected depth
         render_colors = torch.cat(

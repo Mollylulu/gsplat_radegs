@@ -37,6 +37,8 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     const int32_t *__restrict__ tile_offsets, // [..., tile_height, tile_width]
     const int32_t *__restrict__ flatten_ids,  // [n_isects]
     // fwd outputs
+    const scalar_t *__restrict__ render_colors, // [..., image_height,
+                                                // image_width, CDIM]
     const scalar_t
         *__restrict__ render_alphas,      // [..., image_height, image_width, 1]
     const int32_t *__restrict__ last_ids, // [..., image_height, image_width]
@@ -58,6 +60,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     scalar_t *__restrict__ v_ray_ts,       // [..., N] or [nnz]
     scalar_t *__restrict__ v_ray_planes,   // [..., N, 2] or [nnz, 2]
     scalar_t *__restrict__ v_normals,      // [..., N, 3] or [nnz, 3]
+    const scalar_t *__restrict__ v_render_distort,
     const bool radegs
 ) {
     auto block = cg::this_thread_block();
@@ -69,6 +72,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
 
     tile_offsets += image_id * tile_height * tile_width;
     render_alphas += image_id * image_height * image_width;
+    render_colors += image_id * image_height * image_width * CDIM;
     last_ids += image_id * image_height * image_width;
     v_render_colors += image_id * image_height * image_width * CDIM;
     v_render_alphas += image_id * image_height * image_width;
@@ -84,6 +88,9 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
     }
     if (masks != nullptr) {
         masks += image_id * tile_height * tile_width;
+    }
+    if (v_render_distort != nullptr) {
+        v_render_distort += image_id * image_height * image_width;
     }
 
     // when the mask is provided, do nothing and return if
@@ -171,6 +178,19 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
         median_idx = 0;
     }
 
+    // PREPARE FOR DISTORTION (IF DISTORSION LOSS ENABLED)
+    float v_distort = 0.f;
+    float accum_d, accum_w;
+    float accum_d_buffer, accum_w_buffer, distort_buffer;
+    if (v_render_distort != nullptr) {
+        v_distort = v_render_distort[pix_id];
+        // last channel of render_colors is accumulated depth
+        accum_d_buffer = render_colors[pix_id * CDIM + CDIM - 1];
+        accum_d = accum_d_buffer;
+        accum_w_buffer = render_alphas[pix_id];
+        accum_w = accum_w_buffer;
+        distort_buffer = 0.f;
+    }
 
     // collect and process batches of gaussians
     // each thread loads one gaussian at a time before rasterizing
@@ -242,6 +262,7 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
             if (!warp.any(valid)) {
                 continue;
             }
+
             float v_rgb_local[CDIM] = {0.f};
             vec3 v_conic_local = {0.f, 0.f, 0.f};
             vec2 v_xy_local = {0.f, 0.f};
@@ -280,6 +301,25 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                     v_alpha += -T_final * ra * accum;
                 }
 
+                // contribution from distortion
+                if (v_render_distort != nullptr) {
+                    // last channel of colors is depth
+                    float depth = rgbs_batch[t * CDIM + CDIM - 1];
+                    float dl_dw =
+                        2.0f *
+                        (2.0f * (depth * accum_w_buffer - accum_d_buffer) +
+                         (accum_d - depth * accum_w));
+                    // df / d(alpha)
+                    v_alpha += (dl_dw * T - distort_buffer * ra) * v_distort;
+                    accum_d_buffer -= fac * depth;
+                    accum_w_buffer -= fac;
+                    distort_buffer += dl_dw * fac;
+                    // df / d(depth). put it in the last channel of v_rgb
+                    v_rgb_local[CDIM - 1] += 2.0f * fac *
+                                             (2.0f - 2.0f * T - accum_w + fac) *
+                                             v_distort;
+                }
+
                 if (radegs) {
                     // depth/normal gradients (always computed, independent of backgrounds)
                     v_normal_local = fac * v_render_en;
@@ -298,8 +338,6 @@ __global__ void rasterize_to_pixels_3dgs_bwd_kernel(
                     v_alpha += (t_opt * T - t_buffer * ra) * v_render_et;
                     t_buffer += t_opt * fac;
                 }
-                
-
 
                 if (opac * vis <= 0.999f) {
                     const float v_sigma = -opac * vis * v_alpha;
@@ -396,6 +434,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids,  // [n_isects]
     // forward outputs
+    const at::Tensor render_colors, // [..., image_height, image_width, CDIM]
     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
     const at::Tensor last_ids,      // [..., image_height, image_width]
     const c10::optional<at::Tensor> median_ids,    // [..., image_height, image_width]
@@ -414,6 +453,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
     c10::optional<at::Tensor> v_ray_ts,                    // [..., N] or [nnz]
     c10::optional<at::Tensor> v_ray_planes,                // [..., N, 2] or [nnz, 2]
     c10::optional<at::Tensor> v_normals,                   // [..., N, 3] or [nnz, 3]
+    const at::Tensor v_render_distort,
     const bool radegs
 ) {
     bool packed = means2d.dim() == 2;
@@ -481,6 +521,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
             Ks.has_value() ? Ks.value().data_ptr<float>() : nullptr,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
+            render_colors.data_ptr<float>(),
             render_alphas.data_ptr<float>(),
             last_ids.data_ptr<int32_t>(),
             median_ids.has_value() ? median_ids.value().data_ptr<int32_t>() : nullptr,
@@ -509,6 +550,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
             v_ray_ts.has_value() ? v_ray_ts.value().data_ptr<float>() : nullptr,
             v_ray_planes.has_value() ? v_ray_planes.value().data_ptr<float>() : nullptr,
             v_normals.has_value() ? v_normals.value().data_ptr<float>() : nullptr,
+            v_render_distort.data_ptr<float>(),
             radegs
         );
 }
@@ -533,6 +575,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
         const c10::optional<at::Tensor> Ks,                                    \
         const at::Tensor tile_offsets,                                         \
         const at::Tensor flatten_ids,                                          \
+        const at::Tensor render_colors,                                        \
         const at::Tensor render_alphas,                                        \
         const at::Tensor last_ids,                                             \
         const c10::optional<at::Tensor> median_ids,                            \
@@ -549,6 +592,7 @@ void launch_rasterize_to_pixels_3dgs_bwd_kernel(
         c10::optional<at::Tensor> v_ray_ts,                                    \
         c10::optional<at::Tensor> v_ray_planes,                                \
         c10::optional<at::Tensor> v_normals,                                   \
+        const at::Tensor v_render_distort,                                                   \
         const bool radegs                                                      \
     );
 

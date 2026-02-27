@@ -70,7 +70,7 @@ projection_ewa_3dgs_fused_fwd(
     const CameraModelType camera_model,
     const bool radegs
 );
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 projection_ewa_3dgs_fused_bwd(
     // fwd inputs
     const at::Tensor means,                // [..., N, 3]
@@ -138,7 +138,7 @@ projection_ewa_3dgs_packed_fwd(
     const CameraModelType camera_model,
     const bool radegs
 );
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 projection_ewa_3dgs_packed_bwd(
     // fwd inputs
     const at::Tensor means,                // [..., N, 3]
@@ -247,6 +247,7 @@ std::tuple<
     at::Tensor,
     at::Tensor,
     at::Tensor,
+    at::Tensor,
     at::Tensor>
 rasterize_to_pixels_3dgs_fwd(
     // Gaussian parameters
@@ -299,6 +300,7 @@ rasterize_to_pixels_3dgs_bwd(
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids,  // [n_isects]
     // forward outputs
+    const at::Tensor render_colors, // [..., image_height, image_width, channels]
     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
     const at::Tensor last_ids,      // [..., image_height, image_width]
     const c10::optional<at::Tensor>
@@ -312,6 +314,7 @@ rasterize_to_pixels_3dgs_bwd(
         v_median_depths, // [..., image_height, image_width, 1]
     const c10::optional<at::Tensor>
         v_expected_normals, // [..., image_height, image_width, 3]
+    const at::Tensor v_render_distort, // [..., image_height, image_width, 1]
     // options
     bool absgrad,
     const bool radegs

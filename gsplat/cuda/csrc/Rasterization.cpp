@@ -25,6 +25,7 @@ std::tuple<
     at::Tensor,
     at::Tensor,
     at::Tensor,
+    at::Tensor,
     at::Tensor>
 rasterize_to_pixels_3dgs_fwd(
     // Gaussian parameters
@@ -119,6 +120,10 @@ rasterize_to_pixels_3dgs_fwd(
         median_ids = at::empty({0}, opt.dtype(at::kInt));
     }
 
+    at::DimVector render_distort_dims(image_dims);
+    render_distort_dims.append({image_height, image_width, 1});
+    at::Tensor render_distort = at::empty(render_distort_dims, opt);
+
     at::DimVector last_ids_dims(image_dims);
     last_ids_dims.append({image_height, image_width});
     at::Tensor last_ids = at::empty(last_ids_dims, opt.dtype(at::kInt));
@@ -147,6 +152,7 @@ rasterize_to_pixels_3dgs_fwd(
             expected_depths,                                                   \
             median_depths,                                                     \
             expected_normals,                                                  \
+            render_distort,                                                    \
             median_ids,                                                        \
             last_ids                                                           \
         );                                                                     \
@@ -186,6 +192,7 @@ rasterize_to_pixels_3dgs_fwd(
         expected_depths,
         median_depths,
         expected_normals,
+        render_distort,
         median_ids,
         last_ids
     );
@@ -221,10 +228,12 @@ rasterize_to_pixels_3dgs_bwd(
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids,  // [n_isects]
     // forward outputs
+    const at::Tensor
+        render_colors, // [..., image_height, image_width, channels]
     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
+    const at::Tensor last_ids,      // [..., image_height, image_width]
     const c10::optional<at::Tensor>
-        median_ids,            // [..., image_height, image_width]
-    const at::Tensor last_ids, // [..., image_height, image_width]
+        median_ids, // [..., image_height, image_width]
     // gradients of outputs
     const at::Tensor
         v_render_colors, // [..., image_height, image_width, channels]
@@ -235,6 +244,7 @@ rasterize_to_pixels_3dgs_bwd(
         v_median_depths, // [..., image_height, image_width, 1]
     const c10::optional<at::Tensor>
         v_expected_normals, // [..., image_height, image_width, 3]
+    const at::Tensor v_render_distort, // [..., image_height, image_width, 1]
     // options
     bool absgrad,
     const bool radegs
@@ -274,10 +284,12 @@ rasterize_to_pixels_3dgs_bwd(
     }
     CHECK_INPUT(tile_offsets);
     CHECK_INPUT(flatten_ids);
+    CHECK_INPUT(render_colors);
     CHECK_INPUT(render_alphas);
     CHECK_INPUT(last_ids);
     CHECK_INPUT(v_render_colors);
     CHECK_INPUT(v_render_alphas);
+    CHECK_INPUT(v_render_distort);
     if (backgrounds.has_value()) {
         CHECK_INPUT(backgrounds.value());
     }
@@ -326,6 +338,7 @@ rasterize_to_pixels_3dgs_bwd(
             Ks,                                                                \
             tile_offsets,                                                      \
             flatten_ids,                                                       \
+            render_colors,                                                     \
             render_alphas,                                                     \
             last_ids,                                                          \
             median_ids,                                                        \
@@ -342,6 +355,7 @@ rasterize_to_pixels_3dgs_bwd(
             radegs ? c10::optional<at::Tensor>(v_ray_ts) : c10::nullopt,       \
             radegs ? c10::optional<at::Tensor>(v_ray_planes) : c10::nullopt,   \
             radegs ? c10::optional<at::Tensor>(v_normals) : c10::nullopt,      \
+            v_render_distort, \
             radegs                                                             \
         );                                                                     \
         break;

@@ -147,8 +147,8 @@ __global__ void projection_ewa_3dgs_packed_fwd_kernel(
                 image_height,
                 covar2d,
                 mean2d,
-                write_ray ? &ray_plane : nullptr,
-                write_ray ? &normal : nullptr
+                ray_plane,
+                normal
             );
             break;
         case CameraModelType::ORTHO: // orthographic projection
@@ -448,7 +448,8 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
     scalar_t *__restrict__ v_covars,  // [B, N, 6] or [nnz, 6] Optional
     scalar_t *__restrict__ v_quats,   // [B, N, 4] or [nnz, 4] Optional
     scalar_t *__restrict__ v_scales,  // [B, N, 3] or [nnz, 3] Optional
-    scalar_t *__restrict__ v_viewmats // [B, C, 4, 4] Optional
+    scalar_t *__restrict__ v_viewmats, // [B, C, 4, 4] Optional
+    scalar_t *__restrict__ v_Ks        // [B, C, 3, 3] Optional
 ) {
     // parallelize over nnz.
     uint32_t idx = cg::this_grid().thread_rank();
@@ -550,23 +551,37 @@ __global__ void projection_ewa_3dgs_packed_bwd_kernel(
     float fx = Ks[0], cx = Ks[2], fy = Ks[4], cy = Ks[5];
     mat3 v_covar_c(0.f);
     vec3 v_mean_c(0.f);
+    mat3 v_K(0.f);
+
     switch (camera_model) {
     case CameraModelType::PINHOLE: // perspective projection
+        // persp_proj_vjp(
+        //     mean_c,
+        //     covar_c,
+        //     fx,
+        //     fy,
+        //     cx,
+        //     cy,
+        //     image_width,
+        //     image_height,
+        //     v_covar2d,
+        //     glm::make_vec2(v_means2d),
+        //     v_ray_plane,
+        //     v_normal,
+        //     v_mean_c,
+        //     v_covar_c,
+        //     v_K
+        // );
+        vec2 v_ray_plane_val = radegs ? vec2(v_ray_planes[0], v_ray_planes[1]) : vec2(0.f);
+        vec3 v_normal_val    = radegs ? vec3(v_normals[0], v_normals[1], v_normals[2]) : vec3(0.f);
+
         persp_proj_vjp(
-            mean_c,
-            covar_c,
-            fx,
-            fy,
-            cx,
-            cy,
-            image_width,
-            image_height,
-            v_covar2d,
-            glm::make_vec2(v_means2d),
-            write_ray ? &v_ray_plane : nullptr,
-            write_ray ? &v_normal : nullptr,
-            v_mean_c,
-            v_covar_c
+            mean_c, covar_c, fx, fy, cx, cy, image_width, image_height,
+            v_covar2d, glm::make_vec2(v_means2d),
+            v_ray_plane_val,
+            v_normal_val,
+            v_mean_c, v_covar_c, v_K,
+            /*has_radegs_grad=*/(radegs && v_ray_ts != nullptr && v_ray_planes != nullptr && v_normals != nullptr)
         );
         break;
     case CameraModelType::ORTHO: // orthographic projection
@@ -754,7 +769,8 @@ void launch_projection_ewa_3dgs_packed_bwd_kernel(
     at::optional<at::Tensor> v_covars,  // [..., N, 6] or [nnz, 6] Optional
     at::optional<at::Tensor> v_quats,   // [..., N, 4] or [nnz, 4] Optional
     at::optional<at::Tensor> v_scales,  // [..., N, 3] or [nnz, 3] Optional
-    at::optional<at::Tensor> v_viewmats // [..., C, 4, 4] Optional
+    at::optional<at::Tensor> v_viewmats, // [..., C, 4, 4] Optional
+    at::optional<at::Tensor> v_Ks        // [..., C, 3, 3] Optional
 ) {
     uint32_t N = means.size(-2);          // number of gaussians
     uint32_t C = viewmats.size(-3);       // number of cameras
@@ -826,7 +842,9 @@ void launch_projection_ewa_3dgs_packed_bwd_kernel(
                                        : v_scales.value().data_ptr<scalar_t>(),
                     v_viewmats.has_value()
                         ? v_viewmats.value().data_ptr<scalar_t>()
-                        : nullptr
+                        : nullptr,
+                    v_Ks.has_value() ? v_Ks.value().data_ptr<scalar_t>()
+                                     : nullptr
                 );
         }
     );

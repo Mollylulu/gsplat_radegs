@@ -2,6 +2,7 @@
 #pragma once
 
 #include "Common.h"
+#include "auxiliary.h"
 #include <glm/gtx/pca.hpp>
 
 #include <cooperative_groups.h>
@@ -497,8 +498,38 @@ inline __device__ void ortho_proj_vjp(
     v_mean3d += vec3(fx * v_mean2d[0], fy * v_mean2d[1], 0.f);
 }
 
+__forceinline__ __device__ mat3 sym3_make_I() {
+    return mat3(
+        1.f, 0.f, 0.f,
+        0.f, 1.f, 0.f,
+        0.f, 0.f, 1.f
+    );
+}
+
+__forceinline__ __device__ bool sym3_inverse_reg(
+    const mat3& C,
+    mat3& Cinv,
+    float rel_jitter = 1e-6f,   // 推荐 1e-6~1e-4，越大越稳但越“糊”
+    float abs_jitter = 1e-8f    // 最小 jitter
+) {
+    // 对称化（避免数值误差导致非对称）
+    mat3 Cs = 0.5f * (C + glm::transpose(C));
+
+    float tr = Cs[0][0] + Cs[1][1] + Cs[2][2];
+    float lam = fmaxf(abs_jitter, rel_jitter * fmaxf(tr, abs_jitter));
+
+    mat3 Creg = Cs + lam * sym3_make_I();
+
+    // glm::inverse 对 3x3 会生成较多指令，但比 eigen 稳定很多
+    Cinv = glm::inverse(Creg);
+
+    // 简单 sanity（可选）
+    float s = Cinv[0][0] + Cinv[1][1] + Cinv[2][2];
+    return isfinite(s);
+}
+
+
 inline __device__ void persp_proj(
-    // inputs
     const vec3 mean3d,
     const mat3 cov3d,
     const float fx,
@@ -507,119 +538,120 @@ inline __device__ void persp_proj(
     const float cy,
     const uint32_t width,
     const uint32_t height,
-    // outputs
     mat2 &cov2d,
     vec2 &mean2d,
-    vec2 *ray_plane,
-    vec3 *normal
+    vec2 &ray_plane,
+    vec3 &normal
 ) {
-    float x = mean3d[0], y = mean3d[1], z = mean3d[2];
+    const float x = mean3d[0], y = mean3d[1], z = mean3d[2];
 
-    float tan_fovx = 0.5f * width / fx;
-    float tan_fovy = 0.5f * height / fy;
-    float lim_x_pos = (width - cx) / fx + 0.3f * tan_fovx;
-    float lim_x_neg = cx / fx + 0.3f * tan_fovx;
-    float lim_y_pos = (height - cy) / fy + 0.3f * tan_fovy;
-    float lim_y_neg = cy / fy + 0.3f * tan_fovy;
+    const float tan_fovx = 0.5f * (float)width  / fx;
+    const float tan_fovy = 0.5f * (float)height / fy;
+    const float lim_x_pos = ((float)width  - cx) / fx + 0.3f * tan_fovx;
+    const float lim_x_neg = cx / fx + 0.3f * tan_fovx;
+    const float lim_y_pos = ((float)height - cy) / fy + 0.3f * tan_fovy;
+    const float lim_y_neg = cy / fy + 0.3f * tan_fovy;
 
-    float rz = 1.f / z;
-    float rz2 = rz * rz;
-    float u = min(lim_x_pos, max(-lim_x_neg, x * rz));
-    float v = min(lim_y_pos, max(-lim_y_neg, y * rz));
-    float tx = z * u;
-    float ty = z * v;
+    const float rz  = 1.f / z;
+    const float rz2 = rz * rz;
 
-    // mat3x2 is 3 columns x 2 rows.
+    const float u = min(lim_x_pos, max(-lim_x_neg, x * rz));
+    const float v = min(lim_y_pos, max(-lim_y_neg, y * rz));
+    const float tx = z * u;
+    const float ty = z * v;
+
     mat3x2 J = mat3x2(
-        fx * rz,
-        0.f, // 1st column
-        0.f,
-        fy * rz, // 2nd column
-        -fx * tx * rz2,
-        -fy * ty * rz2 // 3rd column
+        fx * rz, 0.f,
+        0.f, fy * rz,
+        -fx * tx * rz2, -fy * ty * rz2
     );
+
     cov2d = J * cov3d * glm::transpose(J);
-    mean2d = vec2({fx * x * rz + cx, fy * y * rz + cy});
+    mean2d.x = fx * x * rz + cx;
+    mean2d.y = fy * y * rz + cy;
 
-    if (ray_plane != nullptr && normal != nullptr) {
-        // Compute ray space intersection plane
-        auto length = [](float x, float y, float z) {
-            return sqrt(x * x + y * y + z * z);
-        };
-        mat3 cov3d_eigen_vector;
-        vec3 cov3d_eigen_value;
-        int D = glm::findEigenvaluesSymReal(
-            cov3d, cov3d_eigen_value, cov3d_eigen_vector
-        );
-        unsigned int min_id =
-            cov3d_eigen_value[0] > cov3d_eigen_value[1]
-                ? (cov3d_eigen_value[1] > cov3d_eigen_value[2] ? 2 : 1)
-                : (cov3d_eigen_value[0] > cov3d_eigen_value[2] ? 2 : 0);
-        mat3 cov3d_inv;
-        bool well_conditioned = cov3d_eigen_value[min_id] > 1E-8;
-        vec3 eigenvector_min;
-        if (well_conditioned) {
-            mat3 diag = mat3(
-                1 / cov3d_eigen_value[0],
-                0,
-                0,
-                0,
-                1 / cov3d_eigen_value[1],
-                0,
-                0,
-                0,
-                1 / cov3d_eigen_value[2]
-            );
-            cov3d_inv =
-                cov3d_eigen_vector * diag * glm::transpose(cov3d_eigen_vector);
-        } else {
-            eigenvector_min = cov3d_eigen_vector[min_id];
-            cov3d_inv = glm::outerProduct(eigenvector_min, eigenvector_min);
-        }
-        vec3 uvh = {u, v, 1};
-        vec3 Cinv_uvh = cov3d_inv * uvh;
-        if (length(Cinv_uvh.x, Cinv_uvh.y, Cinv_uvh.z) < 1E-12 || D == 0) {
-            *normal = {0, 0, 0};
-            *ray_plane = {0, 0};
-        } else {
-            float l = length(tx, ty, z);
-            mat3 nJ_T = glm::mat3(
-                rz,
-                0.f,
-                -tx * rz2, // 1st column
-                0.f,
-                rz,
-                -ty * rz2, // 2nd column
-                tx / l,
-                ty / l,
-                z / l // 3rd column
-            );
-            float uu = u * u;
-            float vv = v * v;
-            float uv = u * v;
+    auto length3 = [](float a, float b, float c) {
+        return sqrtf(a * a + b * b + c * c);
+    };
 
-            mat3x2 nJ_inv_T = mat3x2(
-                vv + 1,
-                -uv, // 1st column
-                -uv,
-                uu + 1, // 2nd column
-                -u,
-                -v // 3nd column
-            );
-            float factor = l / (uu + vv + 1);
-            vec3 Cinv_uvh_n = glm::normalize(Cinv_uvh);
-            float u_Cinv_u_n_clmap = max(glm::dot(Cinv_uvh_n, uvh), 1E-7);
-            vec2 plane = nJ_inv_T * (Cinv_uvh_n / u_Cinv_u_n_clmap);
-            vec3 ray_normal_vector = {-plane.x * factor, -plane.y * factor, -1};
-            vec3 cam_normal_vector = nJ_T * ray_normal_vector;
-            *normal = glm::normalize(cam_normal_vector);
-            *ray_plane = {plane.x * factor / fx, plane.y * factor / fy};
-        }
+    // 默认输出清零（便于早退）
+    ray_plane.x = 0.f; ray_plane.y = 0.f;
+    normal.x = 0.f; normal.y = 0.f; normal.z = 0.f;
+
+    // --------- 不用 eigen：inverse + jitter ---------
+    mat3 cov3d_inv;
+    if (!sym3_inverse_reg(cov3d, cov3d_inv, /*rel_jitter=*/1e-6f, /*abs_jitter=*/1e-8f)) {
+        return;
     }
+
+    vec3 uvh; uvh.x = u; uvh.y = v; uvh.z = 1.f;
+    const vec3 Cinv_uvh = cov3d_inv * uvh;
+
+    const float Cn = length3(Cinv_uvh.x, Cinv_uvh.y, Cinv_uvh.z);
+    if (Cn < 1E-12f || !isfinite(Cn)) {
+        return;
+    }
+
+    const float l = length3(tx, ty, z);
+    mat3 nJ_T = glm::mat3(
+        rz, 0.f, -tx * rz2,
+        0.f, rz, -ty * rz2,
+        tx / l, ty / l, z / l
+    );
+
+    const float uu = u * u;
+    const float vv = v * v;
+    const float uv = u * v;
+
+    mat3x2 nJ_inv_T = mat3x2(
+        vv + 1.f, -uv,
+        -uv, uu + 1.f,
+        -u, -v
+    );
+
+    const float nl = uu + vv + 1.f;
+    const float factor = l / nl;
+
+    const vec3 Cinv_uvh_n = Cinv_uvh / Cn;
+    float vbn = glm::dot(Cinv_uvh_n, uvh);
+    if (!isfinite(vbn)) {
+        return;
+    }
+    vbn = max(vbn, 1E-7f);
+
+    const vec2 plane = nJ_inv_T * (Cinv_uvh_n / vbn);
+
+    vec3 ray_normal_vector;
+    ray_normal_vector.x = -plane.x * factor;
+    ray_normal_vector.y = -plane.y * factor;
+    ray_normal_vector.z = -1.f;
+
+    const vec3 cam_normal_vector = nJ_T * ray_normal_vector;
+
+    const float n2 =
+        cam_normal_vector.x * cam_normal_vector.x +
+        cam_normal_vector.y * cam_normal_vector.y +
+        cam_normal_vector.z * cam_normal_vector.z;
+
+    if (n2 > 1e-20f && isfinite(n2)) {
+        const float invn = rsqrtf(n2);
+        normal.x = cam_normal_vector.x * invn;
+        normal.y = cam_normal_vector.y * invn;
+        normal.z = cam_normal_vector.z * invn;
+    }
+
+    ray_plane.x = plane.x * factor / fx;
+    ray_plane.y = plane.y * factor / fy;
+
+    // // for debug
+    // ray_plane.x = 0.5f;
+    // ray_plane.y = 0.6f;
+    // normal.x = 0.1f;
+    // normal.y = 0.2f;
+    // normal.z = 0.3f;
 }
 
 inline __device__ void persp_proj_vjp(
-    // fwd inputs
     const vec3 mean3d,
     const mat3 cov3d,
     const float fx,
@@ -628,248 +660,256 @@ inline __device__ void persp_proj_vjp(
     const float cy,
     const uint32_t width,
     const uint32_t height,
-    // grad outputs
     const mat2 v_cov2d,
     const vec2 v_mean2d,
-    const vec2 *v_ray_plane,
-    const vec3 *v_normal,
-    // grad inputs
+    const vec2 v_ray_plane_in,
+    const vec3 v_normal_in,
     vec3 &v_mean3d,
-    mat3 &v_cov3d
+    mat3 &v_cov3d,
+    mat3 &v_K,
+    const bool has_radegs_grad
 ) {
-    float x = mean3d[0], y = mean3d[1], z = mean3d[2];
-    vec2 v_ray_plane_val = v_ray_plane != nullptr ? *v_ray_plane : vec2(0.f);
-    vec3 v_normal_val = v_normal != nullptr ? *v_normal : vec3(0.f);
+    const float x = mean3d[0], y = mean3d[1], z = mean3d[2];
 
-    float tan_fovx = 0.5f * width / fx;
-    float tan_fovy = 0.5f * height / fy;
-    float lim_x_pos = (width - cx) / fx + 0.3f * tan_fovx;
-    float lim_x_neg = cx / fx + 0.3f * tan_fovx;
-    float lim_y_pos = (height - cy) / fy + 0.3f * tan_fovy;
-    float lim_y_neg = cy / fy + 0.3f * tan_fovy;
+    // If radegs grad is disabled, treat them as zero
+    const vec2 v_ray_plane_val = has_radegs_grad ? v_ray_plane_in : vec2(0.f);
+    const vec3 v_normal_val    = has_radegs_grad ? v_normal_in    : vec3(0.f);
 
-    float rz = 1.f / z;
-    float rz2 = rz * rz;
-    float u = min(lim_x_pos, max(-lim_x_neg, x * rz));
-    float v = min(lim_y_pos, max(-lim_y_neg, y * rz));
-    float tx = z * u;
-    float ty = z * v;
+    const float tan_fovx = 0.5f * (float)width  / fx;
+    const float tan_fovy = 0.5f * (float)height / fy;
+    const float lim_x_pos = ((float)width  - cx) / fx + 0.3f * tan_fovx;
+    const float lim_x_neg = cx / fx + 0.3f * tan_fovx;
+    const float lim_y_pos = ((float)height - cy) / fy + 0.3f * tan_fovy;
+    const float lim_y_neg = cy / fy + 0.3f * tan_fovy;
 
-    mat3 v_cov3d_ = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const float rz  = 1.f / z;
+    const float rz2 = rz * rz;
+    const float u = min(lim_x_pos, max(-lim_x_neg, x * rz));
+    const float v = min(lim_y_pos, max(-lim_y_neg, y * rz));
+    const float tx = z * u;
+    const float ty = z * v;
 
-    // mat3x2 is 3 columns x 2 rows.
     mat3x2 J = mat3x2(
-        fx * rz,
-        0.f, // 1st column
-        0.f,
-        fy * rz, // 2nd column
-        -fx * tx * rz2,
-        -fy * ty * rz2 // 3rd column
+        fx * rz, 0.f,
+        0.f, fy * rz,
+        -fx * tx * rz2, -fy * ty * rz2
     );
 
-    // Compute ray space intersection plane
-    auto length = [](float x, float y, float z) {
-        return sqrt(x * x + y * y + z * z);
+    auto length3 = [](float a, float b, float c) {
+        return sqrtf(a * a + b * b + c * c);
     };
 
-    mat3 cov3d_eigen_vector;
-    vec3 cov3d_eigen_value;
-    int D = glm::findEigenvaluesSymReal(
-        cov3d, cov3d_eigen_value, cov3d_eigen_vector
-    );
-    unsigned int min_id =
-        cov3d_eigen_value[0] > cov3d_eigen_value[1]
-            ? (cov3d_eigen_value[1] > cov3d_eigen_value[2] ? 2 : 1)
-            : (cov3d_eigen_value[0] > cov3d_eigen_value[2] ? 2 : 0);
-    mat3 cov3d_inv;
-    bool well_conditioned = cov3d_eigen_value[min_id] > 1E-8;
-    vec3 eigenvector_min;
-    if (well_conditioned) {
-        mat3 diag = mat3(
-            1 / cov3d_eigen_value[0],
-            0,
-            0,
-            0,
-            1 / cov3d_eigen_value[1],
-            0,
-            0,
-            0,
-            1 / cov3d_eigen_value[2]
-        );
-        cov3d_inv =
-            cov3d_eigen_vector * diag * glm::transpose(cov3d_eigen_vector);
-    } else {
-        eigenvector_min = cov3d_eigen_vector[min_id];
-        cov3d_inv = glm::outerProduct(eigenvector_min, eigenvector_min);
-    }
-    vec3 uvh = {u, v, 1};
-    vec3 Cinv_uvh = cov3d_inv * uvh;
-    float l, v_u, v_v, v_l;
-    mat3 v_nJ_T;
-    if (length(Cinv_uvh.x, Cinv_uvh.y, Cinv_uvh.z) < 1E-12 || D == 0) {
-        l = 1.f;
-        v_u = 0.f;
-        v_v = 0.f;
-        v_l = 0.f;
-        v_nJ_T = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-    } else {
-        l = length(tx, ty, z);
-        mat3 nJ_T = glm::mat3(
-            rz,
-            0.f,
-            -tx * rz2, // 1st column
-            0.f,
-            rz,
-            -ty * rz2, // 2nd column
-            tx / l,
-            ty / l,
-            z / l // 3rd column
-        );
-        float uu = u * u;
-        float vv = v * v;
-        float uv = u * v;
+    // ------------------------------------------------------------
+    // 1) RaDe-GS branch (no eigen): inverse(sym(C)+lam I)
+    // ------------------------------------------------------------
+    mat3 v_cov3d_radegs = mat3(0.f);
+    float v_u = 0.f, v_v = 0.f, v_l = 0.f;
+    float l = 1.f;
+    mat3 v_nJ_T = mat3(0.f);
 
-        mat3x2 nJ_inv_T = mat3x2(
-            vv + 1,
-            -uv, // 1st column
-            -uv,
-            uu + 1, // 2nd column
-            -u,
-            -v // 3nd column
-        );
-        const float nl = uu + vv + 1;
-        float factor = l / nl;
-        vec3 Cinv_uvh_n = glm::normalize(Cinv_uvh);
-        float u_Cinv_u = glm::dot(Cinv_uvh, uvh);
-        float u_Cinv_u_n = glm::dot(Cinv_uvh_n, uvh);
-        float u_Cinv_u_clmap = max(u_Cinv_u, 1E-7);
-        float u_Cinv_u_n_clmap = max(u_Cinv_u_n, 1E-7);
-        mat3 cov3d_inv_u_Cinv_u = cov3d_inv / u_Cinv_u_clmap;
-        vec3 Cinv_uvh_u_Cinv_u = Cinv_uvh_n / u_Cinv_u_n_clmap;
-        vec2 plane = nJ_inv_T * Cinv_uvh_u_Cinv_u;
-        vec3 ray_normal_vector = {-plane.x * factor, -plane.y * factor, -1};
-        vec3 cam_normal_vector = nJ_T * ray_normal_vector;
-        vec3 normal = glm::normalize(cam_normal_vector);
-        // vec2 ray_plane = {plane.x * factor / fx, plane.y * factor / fy};
+    // Only do RaDeGS VJP if grads are enabled (otherwise keep them 0)
+    if (has_radegs_grad) {
+        mat3 cov3d_inv;
+        const bool inv_ok = sym3_inverse_reg(cov3d, cov3d_inv, /*rel_jitter=*/1e-6f, /*abs_jitter=*/1e-8f);
 
-        float cam_normal_vector_length = glm::length(cam_normal_vector);
+        vec3 uvh; uvh.x = u; uvh.y = v; uvh.z = 1.f;
 
-        vec3 v_normal_l = v_normal_val / cam_normal_vector_length;
-        vec3 v_cam_normal_vector =
-            v_normal_l - normal * glm::dot(normal, v_normal_l);
-        vec3 v_ray_normal_vector = glm::transpose(nJ_T) * v_cam_normal_vector;
-        v_nJ_T = glm::outerProduct(v_cam_normal_vector, ray_normal_vector);
-
-        vec2 ray_plane_uv = {plane.x * factor, plane.y * factor};
-        const vec2 v_ray_plane_uv = {v_ray_plane_val.x / fx, v_ray_plane_val.y / fy};
-        v_l = glm::dot(
-                  plane, -glm::make_vec2(v_ray_normal_vector) + v_ray_plane_uv
-              ) /
-              nl;
-        vec2 v_plane = {
-            factor * (-v_ray_normal_vector.x + v_ray_plane_uv.x),
-            factor * (-v_ray_normal_vector.y + v_ray_plane_uv.y)
-        };
-        float v_nl =
-            (-v_ray_normal_vector.x * ray_normal_vector.x -
-             v_ray_normal_vector.y * ray_normal_vector.y -
-             v_ray_plane_val.x * ray_plane_uv.x -
-                 v_ray_plane_val.y * ray_plane_uv.y) /
-            nl;
-
-        float tmp = glm::dot(v_plane, plane);
-        if (well_conditioned) {
-            v_cov3d_ += -glm::outerProduct(
-                Cinv_uvh,
-                cov3d_inv_u_Cinv_u *
-                    (uvh * (-tmp) + glm::transpose(nJ_inv_T) * v_plane)
-            );
-        } else {
-            mat3 v_cov3d_inv = glm::outerProduct(
-                uvh,
-                (-tmp * uvh + glm::transpose(nJ_inv_T) * v_plane) /
-                    u_Cinv_u_clmap
-            );
-            vec3 v_eigenvector_min =
-                (v_cov3d_inv + glm::transpose(v_cov3d_inv)) * eigenvector_min;
-            for (int j = 0; j < 3; j++) {
-                if (j != min_id) {
-                    float scale =
-                        glm::dot(cov3d_eigen_vector[j], v_eigenvector_min) /
-                        min(cov3d_eigen_value[min_id] - cov3d_eigen_value[j],
-                            -0.0000001f);
-                    v_cov3d_ += glm::outerProduct(
-                        cov3d_eigen_vector[j] * scale, eigenvector_min
-                    );
-                }
-            }
+        vec3 Cinv_uvh = vec3(0.f);
+        float Cn = 0.f;
+        if (inv_ok) {
+            Cinv_uvh = cov3d_inv * uvh;
+            Cn = length3(Cinv_uvh.x, Cinv_uvh.y, Cinv_uvh.z);
         }
 
-        vec3 v_uvh = cov3d_inv_u_Cinv_u *
-                     (2 * (-tmp) * uvh + glm::transpose(nJ_inv_T) * v_plane);
-        mat3x2 v_nJ_inv_T = glm::outerProduct(v_plane, Cinv_uvh_u_Cinv_u);
+        if (inv_ok && !(Cn < 1E-12f || !isfinite(Cn))) {
+            l = length3(tx, ty, z);
 
-        // derivative of u v in factor, uvh and nJ_inv_T variables.
-        v_u = v_nl * 2 * u // dnl/du
-              + v_uvh.x + (v_nJ_inv_T[0][1] + v_nJ_inv_T[1][0]) * (-v) +
-              2 * v_nJ_inv_T[1][1] * u - v_nJ_inv_T[2][0];
-        v_v = v_nl * 2 * v // dnl/du
-              + v_uvh.y + (v_nJ_inv_T[0][1] + v_nJ_inv_T[1][0]) * (-u) +
-              2 * v_nJ_inv_T[0][0] * v - v_nJ_inv_T[2][1];
+            mat3 nJ_T = glm::mat3(
+                rz, 0.f, -tx * rz2,
+                0.f, rz, -ty * rz2,
+                tx / l, ty / l, z / l
+            );
+
+            const float uu = u * u;
+            const float vv = v * v;
+            const float uv_ = u * v;
+
+            mat3x2 nJ_inv_T = mat3x2(
+                vv + 1.f, -uv_,
+                -uv_, uu + 1.f,
+                -u, -v
+            );
+
+            const float nl = uu + vv + 1.f;
+            const float factor = l / nl;
+
+            const float u_Cinv_u = glm::dot(Cinv_uvh, uvh);
+            const float u_Cinv_u_clamp = max(u_Cinv_u, 1E-7f);
+
+            const vec3 Cinv_uvh_n = Cinv_uvh / Cn;
+            float vbn = glm::dot(Cinv_uvh_n, uvh);
+            const float vbn_clamp = max(vbn, 1E-7f);
+
+            const mat3 cov3d_inv_u = cov3d_inv / u_Cinv_u_clamp;
+            const vec3 Cinv_uvh_u  = Cinv_uvh_n / vbn_clamp;
+
+            const vec2 plane = nJ_inv_T * Cinv_uvh_u;
+
+            // ---- normal branch ----
+            vec3 ray_normal_vector;
+            ray_normal_vector.x = -plane.x * factor;
+            ray_normal_vector.y = -plane.y * factor;
+            ray_normal_vector.z = -1.f;
+
+            const vec3 cam_normal_vector = nJ_T * ray_normal_vector;
+
+            const float n2 =
+                cam_normal_vector.x * cam_normal_vector.x +
+                cam_normal_vector.y * cam_normal_vector.y +
+                cam_normal_vector.z * cam_normal_vector.z;
+
+            vec3 v_cam_normal_vector = vec3(0.f);
+            vec3 v_ray_normal_vector = vec3(0.f);
+
+            if ((n2 > 1e-20f) && isfinite(n2)) {
+                const float invlen = rsqrtf(n2);
+                const vec3 normal_f = cam_normal_vector * invlen;
+                const float cam_len = 1.f / invlen;
+
+                const vec3 v_normal_l = v_normal_val / cam_len;
+                v_cam_normal_vector = v_normal_l - normal_f * glm::dot(normal_f, v_normal_l);
+
+                v_ray_normal_vector = glm::transpose(nJ_T) * v_cam_normal_vector;
+                v_nJ_T = glm::outerProduct(v_cam_normal_vector, ray_normal_vector);
+            } else {
+                v_nJ_T = mat3(0.f);
+            }
+
+            // ---- ray_plane branch ----
+            vec2 ray_plane_uv;
+            ray_plane_uv.x = plane.x * factor;
+            ray_plane_uv.y = plane.y * factor;
+
+            vec2 v_ray_plane_uv;
+            v_ray_plane_uv.x = v_ray_plane_val.x / fx;
+            v_ray_plane_uv.y = v_ray_plane_val.y / fy;
+
+            // d(ray_plane = ray_plane_uv / f)/df
+            v_K[0][0] += -v_ray_plane_val.x * ray_plane_uv.x / (fx * fx);
+            v_K[1][1] += -v_ray_plane_val.y * ray_plane_uv.y / (fy * fy);
+
+            vec2 minus_v_ray_n_xy;
+            minus_v_ray_n_xy.x = -v_ray_normal_vector.x;
+            minus_v_ray_n_xy.y = -v_ray_normal_vector.y;
+
+            v_l = glm::dot(plane, minus_v_ray_n_xy + v_ray_plane_uv) / nl;
+
+            vec2 v_plane;
+            v_plane.x = factor * (-v_ray_normal_vector.x + v_ray_plane_uv.x);
+            v_plane.y = factor * (-v_ray_normal_vector.y + v_ray_plane_uv.y);
+
+            const float v_nl =
+                (-v_ray_normal_vector.x * ray_normal_vector.x -
+                 v_ray_normal_vector.y * ray_normal_vector.y -
+                 v_ray_plane_uv.x * ray_plane_uv.x -
+                 v_ray_plane_uv.y * ray_plane_uv.y) / nl;
+
+            const float tmp = glm::dot(v_plane, plane);
+
+            v_cov3d_radegs += -glm::outerProduct(
+                Cinv_uvh,
+                cov3d_inv_u *
+                    (uvh * (-tmp) + glm::transpose(nJ_inv_T) * v_plane)
+            );
+
+            const vec3 v_uvh = cov3d_inv_u *
+                               (2.f * (-tmp) * uvh + glm::transpose(nJ_inv_T) * v_plane);
+            const mat3x2 v_nJ_inv_T = glm::outerProduct(v_plane, Cinv_uvh_u);
+
+            v_u = v_nl * 2.f * u
+                  + v_uvh.x
+                  + (v_nJ_inv_T[0][1] + v_nJ_inv_T[1][0]) * (-v)
+                  + 2.f * v_nJ_inv_T[1][1] * u
+                  - v_nJ_inv_T[2][0];
+
+            v_v = v_nl * 2.f * v
+                  + v_uvh.y
+                  + (v_nJ_inv_T[0][1] + v_nJ_inv_T[1][0]) * (-u)
+                  + 2.f * v_nJ_inv_T[0][0] * v
+                  - v_nJ_inv_T[2][1];
+        }
     }
 
-    // cov = J * V * Jt; G = df/dcov = v_cov
-    // -> df/dV = Jt * G * J
-    // -> df/dJ = G * J * Vt + Gt * J * V
-    v_cov3d_ += glm::transpose(J) * v_cov2d * J;
+    // ------------------------------------------------------------
+    // 2) cov2d / mean2d VJP (keep)
+    // ------------------------------------------------------------
+    mat3 v_cov3d_total = mat3(0.f);
+    v_cov3d_total += v_cov3d_radegs;
+    v_cov3d_total += glm::transpose(J) * v_cov2d * J;
+    v_cov3d += v_cov3d_total;
 
-    v_cov3d += v_cov3d_;
-    vec3 v_mean3d_ = {0, 0, 0};
-    // df/dx = fx * rz * df/dpixx
-    // df/dy = fy * rz * df/dpixy
-    // df/dz = - fx * mean.x * rz2 * df/dpixx - fy * mean.y * rz2 * df/dpixy
+    vec3 v_mean3d_ = vec3(0.f);
     v_mean3d_ += vec3(
         fx * rz * v_mean2d[0],
         fy * rz * v_mean2d[1],
         -(fx * x * v_mean2d[0] + fy * y * v_mean2d[1]) * rz2
     );
 
-    // df/dx = -fx * rz2 * df/dJ_02
-    // df/dy = -fy * rz2 * df/dJ_12
-    // df/dz = -fx * rz2 * df/dJ_00 - fy * rz2 * df/dJ_11
-    //         + 2 * fx * tx * rz3 * df/dJ_02 + 2 * fy * ty * rz3
-    float rz3 = rz2 * rz;
-    mat3x2 v_J = v_cov2d * J * glm::transpose(cov3d) +
-                 glm::transpose(v_cov2d) * J * cov3d;
+    v_K[0][0] += x * rz * v_mean2d[0];
+    v_K[1][1] += y * rz * v_mean2d[1];
+    v_K[2][0] += v_mean2d[0];
+    v_K[2][1] += v_mean2d[1];
 
-    // fov clipping
-    float l3 = l * l * l;
-    float v_mean3d_x = -fx * rz2 * v_J[2][0] + v_u * rz - v_nJ_T[0][2] * rz2 +
-                       v_nJ_T[2][0] * (1 / l - tx * tx / l3) +
-                       (v_nJ_T[2][1] * ty + v_nJ_T[2][2] * z) * (-tx / l3) +
-                       v_l * tx / l;
-    float v_mean3d_y = -fy * rz2 * v_J[2][1] + v_v * rz - v_nJ_T[1][2] * rz2 +
-                       (v_nJ_T[2][0] * tx + v_nJ_T[2][2] * z) * (-ty / l3) +
-                       v_nJ_T[2][1] * (1 / l - ty * ty / l3) + v_l * ty / l;
+    const float rz3 = rz2 * rz;
+    const mat3x2 v_J = v_cov2d * J * glm::transpose(cov3d) +
+                       glm::transpose(v_cov2d) * J * cov3d;
+
+    const float l3 = l * l * l;
+
+    const float v_mean3d_x =
+        -fx * rz2 * v_J[2][0] + v_u * rz - v_nJ_T[0][2] * rz2 +
+        v_nJ_T[2][0] * (1.f / l - tx * tx / l3) +
+        (v_nJ_T[2][1] * ty + v_nJ_T[2][2] * z) * (-tx / l3) +
+        v_l * tx / l;
+
+    const float v_mean3d_y =
+        -fy * rz2 * v_J[2][1] + v_v * rz - v_nJ_T[1][2] * rz2 +
+        (v_nJ_T[2][0] * tx + v_nJ_T[2][2] * z) * (-ty / l3) +
+        v_nJ_T[2][1] * (1.f / l - ty * ty / l3) +
+        v_l * ty / l;
+
     if (x * rz <= lim_x_pos && x * rz >= -lim_x_neg) {
         v_mean3d_.x += v_mean3d_x;
+        v_K[0][0] -= tx * rz2 * v_J[2][0];
     } else {
         v_mean3d_.z += v_mean3d_x * u;
+        v_K[2][0] += rz * v_J[2][0];
     }
+
     if (y * rz <= lim_y_pos && y * rz >= -lim_y_neg) {
         v_mean3d_.y += v_mean3d_y;
+        v_K[1][1] -= ty * rz2 * v_J[2][1];
     } else {
         v_mean3d_.z += v_mean3d_y * v;
+        v_K[2][1] += rz * v_J[2][1];
     }
-    v_mean3d_.z += -fx * rz2 * v_J[0][0] - fy * rz2 * v_J[1][1] +
-                   2.f * fx * tx * rz3 * v_J[2][0] +
-                   2.f * fy * ty * rz3 * v_J[2][1] -
-                   (v_u * tx + v_v * ty) * rz2 + v_nJ_T[0][0] * (-rz2) +
-                   v_nJ_T[1][1] * (-rz2) + v_nJ_T[0][2] * (2 * tx * rz3) +
-                   v_nJ_T[1][2] * (2 * ty * rz3) +
-                   (v_nJ_T[2][0] * tx + v_nJ_T[2][1] * ty) * (-z / l3) +
-                   v_nJ_T[2][2] * (1 / l - z * z / l3) + v_l * z / l;
+
+    v_mean3d_.z +=
+        -fx * rz2 * v_J[0][0] - fy * rz2 * v_J[1][1] +
+        2.f * fx * tx * rz3 * v_J[2][0] +
+        2.f * fy * ty * rz3 * v_J[2][1] -
+        (v_u * tx + v_v * ty) * rz2 +
+        v_nJ_T[0][0] * (-rz2) + v_nJ_T[1][1] * (-rz2) +
+        v_nJ_T[0][2] * (2.f * tx * rz3) +
+        v_nJ_T[1][2] * (2.f * ty * rz3) +
+        (v_nJ_T[2][0] * tx + v_nJ_T[2][1] * ty) * (-z / l3) +
+        v_nJ_T[2][2] * (1.f / l - z * z / l3) +
+        v_l * z / l;
+
     v_mean3d += v_mean3d_;
+
+    v_K[0][0] += rz * v_J[0][0];
+    v_K[1][1] += rz * v_J[1][1];
 }
 
 inline __device__ void fisheye_proj(

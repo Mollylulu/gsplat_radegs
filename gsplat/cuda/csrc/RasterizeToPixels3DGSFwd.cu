@@ -43,6 +43,7 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
     scalar_t *__restrict__ render_depths, // [I, image_height, image_width, 1]
     scalar_t *__restrict__ median_depths, // [I, image_height, image_width, 1]
     scalar_t *__restrict__ render_normals, // [I, image_height, image_width, 3]
+    scalar_t *__restrict__ render_distort, // [I, image_height, image_width, 1]
     int32_t *__restrict__ median_ids, // [I, image_height, image_width]
     int32_t *__restrict__ last_ids,       // [I, image_height, image_width]
     const bool radegs
@@ -63,6 +64,7 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
     render_depths += image_id * image_height * image_width;
     median_depths += image_id * image_height * image_width;
     render_normals += image_id * image_height * image_width * 3;
+    render_distort += image_id * image_height * image_width;
     median_ids += image_id * image_height * image_width;
     last_ids += image_id * image_height * image_width;
     if (backgrounds != nullptr) {
@@ -145,6 +147,8 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
     float t_out = 0.f;
     float normal_out[3] = {0.f};
     float t_median = 0.f;
+    float distort = 0.f;
+    float accum_vis_depth = 0.f;
     for (uint32_t b = 0; b < num_batches; ++b) {
         // resync all threads before beginning next batch
         // end early if entire tile is done
@@ -163,7 +167,7 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
             const float opac = opacities[g];
             xy_opacity_batch[tr] = {xy.x, xy.y, opac};
             conic_batch[tr] = conics[g];
-            if (radegs && ray_ts != nullptr && ray_planes != nullptr && normals != nullptr) {
+            if (ray_ts != nullptr && ray_planes != nullptr && normals != nullptr) {
                 ray_t_batch[tr] = ray_ts[g];
                 ray_plane_batch[tr] = ray_planes[g];
                 normal_batch[tr] = normals[g];
@@ -220,6 +224,19 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
                 }
             }
 
+            if (render_distort != nullptr) {
+                // the last channel of colors is depth
+                const float depth = c_ptr[CDIM - 1];
+                // in nerfacc, loss_bi_0 = weights * t_mids *
+                // exclusive_sum(weights)
+                const float distort_bi_0 = vis * depth * (1.0f - T);
+                // in nerfacc, loss_bi_1 = weights * exclusive_sum(weights *
+                // t_mids)
+                const float distort_bi_1 = vis * accum_vis_depth;
+                distort += 2.0f * (distort_bi_0 - distort_bi_1);
+                accum_vis_depth += vis * depth;
+            }
+
             cur_idx = batch_start + t;
 
             T = next_T;
@@ -252,6 +269,10 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
 
         // index in bin of last gaussian in this pixel
         last_ids[pix_id] = static_cast<int32_t>(cur_idx);
+
+        if (render_distort != nullptr) {
+            render_distort[pix_id] = distort;
+        }
     }
 }
 
@@ -282,6 +303,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
     at::Tensor expected_depths, // [..., image_height, image_width, 1]
     at::Tensor median_depths, // [..., image_height, image_width, 1]
     at::Tensor expected_normals, // [..., image_height, image_width, 3]
+    at::Tensor render_distort, // [..., image_height, image_width, 1]
     at::Tensor median_ids, // [..., image_height, image_width]
     at::Tensor last_ids // [..., image_height, image_width]
 ) {
@@ -349,6 +371,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
             radegs ? expected_depths.data_ptr<float>() : nullptr,
             radegs ? median_depths.data_ptr<float>() : nullptr,
             radegs ? expected_normals.data_ptr<float>() : nullptr,
+            render_distort.data_ptr<float>(),
             radegs ? median_ids.data_ptr<int32_t>() : nullptr,
             last_ids.data_ptr<int32_t>(),
             radegs
@@ -381,6 +404,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
         at::Tensor expected_depths,                                            \
         at::Tensor median_depths,                                               \
         at::Tensor expected_normals,                                            \
+        at::Tensor render_distort,                                             \
         at::Tensor median_ids,                                                 \
         at::Tensor last_ids                                                    \
     );
